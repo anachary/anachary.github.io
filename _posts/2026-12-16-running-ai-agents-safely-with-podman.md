@@ -1,7 +1,7 @@
 ---
 layout: post
-title:  "Running AI Agents Within a Secured Boundary with Podman"
-summary: "A container was not enough to run AI agents safely, and neither was a VM. What I learned by building a secured boundary with Podman, where it falls short, and what to use in an enterprise."
+title:  "Beyond Containers: What I Learned About Isolating AI Agents with Podman and MicroVMs"
+summary: "I started with a simple question about host isolation and ended up learning why AI agents also need controlled access to credentials and the network. Here is what worked, what surprised me, and what still needs work."
 author: anachary
 date: '2026-12-16 01:00:00 -0500'
 category: "AI"
@@ -10,33 +10,49 @@ keywords: logical programmer, AI agents, sandbox, Podman, krun, microVM, egress 
 permalink: /blog/running-ai-agents-safely-with-podman/
 ---
 
-# Running AI Agents Within a Secured Boundary with Podman
+# Beyond Containers: What I Learned About Isolating AI Agents with Podman and MicroVMs
 
-I kept asking the same question about [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/). A container is already isolated from my machine, and I can keep my secret files outside of it. So why would I need another sandbox?
+I kept asking myself a question. If I am already running my AI agent inside a container, why do I need another sandbox?
 
-To find out, I built one. `podsbx` runs Claude Code, Codex and OpenCode inside microVMs using Podman, and the [code is on GitHub](https://github.com/anachary/podsbx) under the MIT license.
+When I came across [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/), I wanted to understand what problem it was solving. Instead of just reading about it, I decided to try building one myself.
+
+That's how `podsbx` came about. It runs Claude Code, Codex and OpenCode inside microVMs using Podman, and the [code is on GitHub](https://github.com/anachary/podsbx) under the MIT license.
 
 This is a learning project. For enterprise use there are better options, starting with [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/), and I cover them at the end. I also had help: the MCP gateway was mostly pair programming with Claude Code, and Claude Code wrote the network proxy and the unit tests.
 
-## The risk is access, not only escape
+## What am I actually trying to protect?
 
 A coding agent runs commands, and it acts on text it reads in the repository. If a README contains a hidden instruction to send the `.env` file somewhere, the agent may follow it, with my permissions and my API key.
 
-So there are three things to protect: my machine, my credentials and my code.
+I wanted to protect three things:
 
-## A container covers part of the first one
+- **My machine.** The agent should only see the files I deliberately share with it.
+- **My credentials.** The agent should be able to call a model without receiving the real API key.
+- **My code.** The agent should not be able to send it to just any destination or access another project's files.
 
-My first argument was that Podman has no daemon. With Docker, mounting `/var/run/docker.sock` into a container lets an agent ask the daemon for a new container with the whole host disk in it. Podman removes that particular problem.
+Each needs a different kind of protection. Host isolation was my starting point.
 
-The rest stays. A container is a process on my kernel, so a kernel bug can be a way out. The API key is still inside it. And by default, the agent can send data anywhere.
+## Can I solve this by removing the Docker daemon?
 
-## A VM covers the machine, and nothing else
+That was my first thought. Podman can run containers without a central daemon. With Docker, mounting `/var/run/docker.sock` into a container lets an agent ask the daemon for a new container with the whole host disk in it. Rootless, daemonless Podman avoids the need for that socket, but I still need to be careful about exposed runtime sockets and mounted directories.
 
-Podman can start a container with the `krun` runtime, which puts the workload in a microVM with its own kernel. An agent that breaks that kernel is still inside the VM.
+But then I realized that a regular container still shares my host kernel. A vulnerability in that kernel can put the host at risk. If I pass an API key into the container, the agent can read it. And unless I restrict network access, the agent can make outbound connections.
 
-I expected that to be the whole answer. But put a real API key in that VM and leave the internet open, and the agent has no reason to escape. It can send the key out over HTTPS.
+Had I really solved isolation, or just removed one possible way of accessing my host?
 
-That was the main lesson for me. The VM protects the host. Credentials and code need a control point outside the VM, where the agent cannot change it:
+This also helped me understand why [Docker Sandboxes uses microVMs](https://docs.docker.com/ai/sandboxes/security/isolation/). If an agent needs to build containers, giving it access to the host Docker socket can give it access to files and credentials far beyond its own container. The daemon does not automatically retrieve API keys, but it can become a way for the agent to reach sensitive files or other containers. Docker addresses this by running a separate Docker Engine inside each microVM and keeping proxy-managed credentials on the host. I wanted to explore the same underlying security problem using Podman.
+
+## Is a microVM enough?
+
+Removing the daemon was only half the answer. A regular Podman container using `crun` still runs its processes on the host kernel. If a kernel vulnerability allows an agent to break container isolation, the host could still be exposed. Putting another regular container around it would not change that shared kernel.
+
+So I wanted a different isolation boundary, not just another layer of containers. Podman can use the `krun` runtime to run the workload inside a lightweight microVM with a separate guest kernel. Compromising that guest kernel does not automatically grant access to the host, although vulnerabilities in the virtualization layer are still possible.
+
+At this point, I thought I had solved most of my problem. But think about this: if I give my agent a real API key and internet access, why would it even need to escape the VM?
+
+It already has something valuable. It can send that key out over HTTPS.
+
+That realization changed my approach. The microVM strengthens host isolation. For credentials and code, I needed a control point outside the VM that the agent could not change:
 
 ```
 ┌─ HOST ───────────────────────────────────────────────────────────────┐
@@ -61,11 +77,11 @@ That was the main lesson for me. The VM protects the host. Credentials and code 
   Model API   MCP servers   Allowed websites
 ```
 
-## One exit, and the policy lives there
+## What if the agent never gets the real API key?
 
-**The VM has no network.** Its only exit is a relay container that forwards bytes over a unix socket to a gateway process on the host. The relay holds no secrets and makes no decisions.
+**The VM has no direct network access.** Its only exit is a relay container that forwards bytes over a unix socket to a gateway process on the host. The relay holds no secrets and makes no decisions.
 
-**The agent never holds the real key.** It gets a random token for its sandbox. The gateway checks the token, replaces it with the real key, and forwards the request to the model API. The gateway does not listen on any TCP port, and removing the sandbox ends the token.
+**The agent never holds the real key.** Instead of giving the agent an API key, I give it a random token for its sandbox. The gateway checks the token, replaces it with the real key, and forwards the request to the model API. The gateway does not listen on any TCP port, and removing the sandbox invalidates its token. The agent can still consume API credits through the gateway, but it does not receive the provider's key.
 
 **MCP tools use the same path.** The credentials stay on the host, and each tool can be allowed or denied, for example read tools allowed and `delete_*` denied.
 
@@ -77,9 +93,9 @@ podsbx net allow github.com
 podsbx run -w ~/my-project claude
 ```
 
-## What testing showed
+## What did I learn from testing?
 
-I tested with fake keys and a fake model API. A script inside the VM searched for the key and did not find it, and direct connections that skipped the gateway failed. The more useful results were the ones I did not expect.
+I tested with fake keys and a fake model API. A script inside the VM searched for the key and did not find it, and direct connections that skipped the gateway failed. The findings I found most interesting were the ones I did not expect.
 
 **Agents assume the internet is there.** Claude Code's first start and its web fetch both needed a server they could not reach. OpenCode picked its own hosted model, which the gateway refused. Each one needed a configuration change.
 
@@ -104,7 +120,7 @@ If you want to use `podsbx`, these come with it:
 
 **If you want open source, compare the other projects too.** [microsandbox](https://github.com/superradcompany/microsandbox), [Matchlock](https://github.com/jingkaihe/matchlock) and [Gondolin](https://github.com/earendil-works/gondolin) work on the same problem. I have not tested them, so do your own review before you use one at work.
 
-**`podsbx` fits if you want to learn or customize.** It is small enough to read, it does not depend on Docker, and you can change the gateway for your own needs, within the limits above.
+**`podsbx` fits if you want to learn or customize.** If you already use Podman or prefer not to add Docker as another dependency, you can explore this approach. The project is open source under the MIT license. Feel free to experiment, challenge my assumptions and contribute improvements. There is still a lot of room to strengthen its security.
 
 ## Where it could go
 
@@ -112,6 +128,6 @@ Because every request passes through the gateway, it is the natural place for mo
 
 ## Back to the question
 
-Why put another sandbox around a container? Because the container was never protecting the things I was most worried about, and the VM alone was not either. The isolation matters, but the control point outside it matters more.
+I started this project thinking about host isolation. I ended up learning that protecting the host is only one part of running an AI agent in a controlled environment. A microVM strengthens that boundary, and the gateway adds the controls that isolation alone cannot provide.
 
 How do you run your agents today?
