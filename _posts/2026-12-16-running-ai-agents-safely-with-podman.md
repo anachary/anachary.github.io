@@ -149,9 +149,16 @@ The unit tests passed before the tool had run in a real VM. The real runs then f
 
 **What held**: a hostile script inside the VM did not find the key in environment variables, processes or files. Direct connections failed, and hosts that were not allowed were blocked.
 
-**What surprised me - "no network" was not closed on WSL2**: For comparison, I ran the same sandbox as a standard container instead of a VM. It had no network, and it could still open connections to my Windows host. The reason is `vsock`, a direct channel between a virtual machine and its host. WSL2 is a virtual machine, and a standard container shares its kernel, so `--network none` does not close that channel. I do not know what an attacker could do with those ports, only that they accepted a connection. The `krun` VM reached none of them.
+**What surprised me - "no network" was not closed with an older Podman on WSL2**: For comparison, I ran the same sandbox as a standard container instead of a VM. I used Podman 4.9.3, the version in Ubuntu 24.04. The container had no network, and it could still open connections to my Windows host. The reason is `vsock`, a direct channel between a virtual machine and its host. WSL2 is a virtual machine, a standard container shares its kernel, and `--network none` does not close that channel. What closes it is the container's system call filter (seccomp), and that depends on the version:
 
-This was the clearest answer to my original question.
+| Setup on my WSL2 machine | `vsock` to Windows |
+|---|---|
+| Podman 4.9.3, standard container | **Open** on several ports |
+| Podman 6.2.1, standard container | Blocked by the filter |
+| Docker 29, standard container | Blocked by the filter |
+| `krun` microVM | No port answered |
+
+This is not a new discovery. Containers on WSL2 reaching Windows through `vsock` was already reported in November 2026 for Docker Desktop, as [CVE-2026-112917](https://www.tenable.com/cve/CVE-2026-112917). That report is about a way around Docker's filter. In the older Podman, the filter did not block `vsock` at all. So keep Docker, Podman and WSL up to date. I only checked that the ports accepted a connection. I do not know what an attacker could do with them.
 
 **What I got wrong - one sandbox could attack another**: In my first version, all sandboxes of the same agent shared one home folder, to keep history. In a test, sandbox A left a startup hook in that folder. Sandbox B started later on a different project, ran the hook, and its file was copied. Now each project has its own home folder. I ran the same attack again, and the second project lost nothing. Sandboxes of the same project still share a home.
 
